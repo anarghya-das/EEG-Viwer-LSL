@@ -59,7 +59,7 @@ Using it
   Calibrations are saved to Documents/MW75 Tests/sound calibration.json.
 - Your focus: calibrate once (about 4-6 minutes of alternating rest and silent counting), then the score is shown
   as a number, a bar and a flame or rocket, and published to LSL as "MW75 Focus". Each participant's calibration
-  is saved to Documents/MW75 Tests/focus models/<participant>.json.
+  is saved in Documents/MW75 Tests/focus models v2 (one file per participant ID).
 EOF
 DMG="$DIST/MW75 Bench $VERSION.dmg"
 rm -f "$DMG"

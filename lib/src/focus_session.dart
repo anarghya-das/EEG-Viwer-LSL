@@ -193,36 +193,41 @@ class FocusSession extends ChangeNotifier {
   /// Each participant's latest calibration is kept in its own file, so going
   /// back to someone picks up their calibration rather than whoever was
   /// calibrated last.
-  File? _modelFileFor(String participant) => store == null ? null : File('${_modelDir!.path}/${modelFileName(participant)}');
+  File? _modelFileFor(String participant) =>
+      store == null ? null : File('${store!.directory.path}/$modelFolder/${modelFileName(participant)}');
 
-  Directory? get _modelDir => store == null ? null : Directory('${store!.directory.path}/focus models');
+  /// Where calibrations are saved. Older builds saved into [legacyModelFolder];
+  /// this app only reads that folder and never writes or deletes there, so
+  /// moving one participant's calibration cannot overwrite another's.
+  static const modelFolder = 'focus models v2';
+
+  /// The folder of the Dec 7 test build and of the first fix for PR #24.
+  static const legacyModelFolder = 'focus models';
 
   /// A file name for [participant]'s model that no other participant ID can
-  /// share, also where file names ignore case (macOS, Windows): lower-case
-  /// letters, digits and `-` stay as they are, and every other character
-  /// (upper-case letters, `_`, `/`, spaces, …) becomes `_` and the hex of its
-  /// UTF-8 bytes. So `P01` is `_5001.json`, `A/B` is `_41_2f_42.json` and
-  /// `A_B` is `_41_5f_42.json`.
-  static String modelFileName(String participant) {
-    final out = StringBuffer();
-    for (final rune in participant.runes) {
-      final c = String.fromCharCode(rune);
-      if (RegExp(r'^[a-z0-9-]$').hasMatch(c)) {
-        out.write(c);
-      } else {
-        for (final b in utf8.encode(c)) {
-          out.write('_${b.toRadixString(16).padLeft(2, '0')}');
-        }
-      }
-    }
-    return '$out.json';
-  }
+  /// share: `participant-` and the hex of the ID's UTF-8 bytes, e.g. `P01` is
+  /// `participant-503031.json` and `p01` is `participant-703031.json`. Only
+  /// lower-case hex is used, so names stay distinct where file names ignore
+  /// case (macOS, Windows), and the prefix keeps IDs such as `nul` or `CON`
+  /// clear of Windows' reserved names.
+  static String modelFileName(String participant) =>
+      'participant-${[for (final b in utf8.encode(participant)) b.toRadixString(16).padLeft(2, '0')].join()}.json';
 
-  /// The file name this app used before [modelFileName] (Dec 7 test build):
-  /// characters a file name cannot hold became `_`, so two IDs could share it.
-  /// Read only, and only when the ID saved inside matches exactly.
-  static String legacyModelFileName(String participant) =>
-      '${participant.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')}.json';
+  /// The names older builds used in [legacyModelFolder], newest first. Two IDs
+  /// could share one, so a file there is used only when the ID saved inside
+  /// matches exactly.
+  static List<String> legacyModelFileNames(String participant) => [
+    // First fix for PR #24 (Dec 11): a-z, 0-9 and - kept, anything else as _hex.
+    '${[
+      for (final rune in participant.runes)
+        if (RegExp(r'^[a-z0-9-]$').hasMatch(String.fromCharCode(rune)))
+          String.fromCharCode(rune)
+        else
+          for (final b in utf8.encode(String.fromCharCode(rune))) '_${b.toRadixString(16).padLeft(2, '0')}',
+    ].join()}.json',
+    // Dec 7 test build: characters a file name cannot hold became _.
+    '${participant.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')}.json',
+  ];
 
   /// [participant]'s model from [file], or null when the file is missing or
   /// was saved for someone else (the ID inside must match exactly, case
@@ -255,15 +260,20 @@ class FocusSession extends ChangeNotifier {
       final file = _modelFileFor(id);
       try {
         var found = file == null ? null : await _readModel(file, id);
-        // A calibration saved by the Dec 7 test build, under the old name:
-        // use it only if it is this participant's, and move it to the new name.
+        // A calibration saved by an older build: use it only if it is this
+        // participant's, and copy it into the new folder. The old file stays
+        // where it is, so another participant's old file is never touched.
         if (found == null && file != null) {
-          found = await _readModel(File('${_modelDir!.path}/${legacyModelFileName(id)}'), id);
+          for (final name in legacyModelFileNames(id)) {
+            found = await _readModel(File('${store!.directory.path}/$legacyModelFolder/$name'), id);
+            if (found != null) break;
+          }
           if (found != null) {
             try {
+              await file.parent.create(recursive: true);
               await file.writeAsString(jsonEncode(found.$2));
             } catch (e) {
-              debugPrint("[focus] could not move $id's calibration to its new file: $e");
+              debugPrint("[focus] could not copy $id's calibration to its new file: $e");
             }
           }
         }

@@ -25,6 +25,14 @@ class FocusCalibrationSettings {
   /// Skipped at the start of each block: the spoken cue and settling in.
   final double settleSeconds;
 
+  /// One minute: two short blocks of each, to check that a build works
+  /// (cues, screens, a model being made) without the full calibration. Its
+  /// score is rough; blocks of 15 s leave about 24 windows each after settling,
+  /// above the 12 a block needs, with room for some Bluetooth loss.
+  static const quick = FocusCalibrationSettings(blocksPerCondition: 2, blockSeconds: 15, settleSeconds: 3);
+
+  bool get isQuick => blocksPerCondition == quick.blocksPerCondition && blockSeconds == quick.blockSeconds;
+
   Duration get duration => Duration(seconds: (2 * blocksPerCondition * blockSeconds).round());
 
   FocusCalibrationSettings copyWith({int? blocksPerCondition}) => FocusCalibrationSettings(
@@ -178,20 +186,114 @@ class FocusSession extends ChangeNotifier {
   double? _targetSetAt;
   int _run = 0;
 
-  File? get _modelFile => store == null ? null : File('${store!.directory.path}/focus model.json');
+  /// Whose calibration [model] is: the participant it was made for, or null
+  /// when no model is loaded.
+  String? modelParticipant;
 
-  /// Loads the last saved model, if any.
-  Future<void> loadSaved() async {
-    final file = _modelFile;
-    if (file == null || !await file.exists()) return;
-    try {
-      model = FocusModel.fromJson((jsonDecode(await file.readAsString()) as Map).cast<String, Object?>());
-      statusText = 'Using your calibration from ${_date(model!.created)}. Recalibrate if the fit or the day differs.';
-    } on FormatException {
-      statusText = 'Your saved calibration is from an earlier version of the focus score. Recalibrate to use it.';
-    } catch (e) {
-      debugPrint('[focus] could not read the saved model: $e');
+  /// Each participant's latest calibration is kept in its own file, so going
+  /// back to someone picks up their calibration rather than whoever was
+  /// calibrated last.
+  File? _modelFileFor(String participant) =>
+      store == null ? null : File('${store!.directory.path}/$modelFolder/${modelFileName(participant)}');
+
+  /// Where calibrations are saved. Older builds saved into [legacyModelFolder];
+  /// this app only reads that folder and never writes or deletes there, so
+  /// moving one participant's calibration cannot overwrite another's.
+  static const modelFolder = 'focus models v2';
+
+  /// The folder of the Dec 7 test build and of the first fix for PR #24.
+  static const legacyModelFolder = 'focus models';
+
+  /// A file name for [participant]'s model that no other participant ID can
+  /// share: `participant-` and the hex of the ID's UTF-8 bytes, e.g. `P01` is
+  /// `participant-503031.json` and `p01` is `participant-703031.json`. Only
+  /// lower-case hex is used, so names stay distinct where file names ignore
+  /// case (macOS, Windows), and the prefix keeps IDs such as `nul` or `CON`
+  /// clear of Windows' reserved names.
+  static String modelFileName(String participant) =>
+      'participant-${[for (final b in utf8.encode(participant)) b.toRadixString(16).padLeft(2, '0')].join()}.json';
+
+  /// The names older builds used in [legacyModelFolder], newest first. Two IDs
+  /// could share one, so a file there is used only when the ID saved inside
+  /// matches exactly.
+  static List<String> legacyModelFileNames(String participant) => [
+    // First fix for PR #24 (Dec 11): a-z, 0-9 and - kept, anything else as _hex.
+    '${[
+      for (final rune in participant.runes)
+        if (RegExp(r'^[a-z0-9-]$').hasMatch(String.fromCharCode(rune)))
+          String.fromCharCode(rune)
+        else
+          for (final b in utf8.encode(String.fromCharCode(rune))) '_${b.toRadixString(16).padLeft(2, '0')}',
+    ].join()}.json',
+    // Dec 7 test build: characters a file name cannot hold became _.
+    '${participant.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')}.json',
+  ];
+
+  /// [participant]'s model from [file], or null when the file is missing or
+  /// was saved for someone else (the ID inside must match exactly, case
+  /// included). Throws [FormatException] for a model from an older version.
+  static Future<(FocusModel, Map<String, Object?>)?> _readModel(File file, String participant) async {
+    if (!await file.exists()) return null;
+    final json = (jsonDecode(await file.readAsString()) as Map).cast<String, Object?>();
+    if (json['participant'] != participant) {
+      debugPrint('[focus] ${file.path} is not $participant\'s calibration; not loading it');
+      return null;
     }
+    return (FocusModel.fromJson((json['model'] as Map).cast<String, Object?>()), json);
+  }
+
+  int _load = 0;
+
+  /// Loads the current participant's saved calibration, or none when they
+  /// have not been calibrated. Called at start-up and whenever the
+  /// participant changes; a calibration in progress is left alone.
+  Future<void> loadSaved() async {
+    if (calibrating) return;
+    final load = ++_load;
+    final id = store?.participantId;
+    FocusModel? loaded;
+    String status;
+    if (id == null) {
+      status = 'Add a participant to calibrate their focus score.';
+    } else {
+      status = 'No calibration for $id yet. Calibrate to create their focus score.';
+      final file = _modelFileFor(id);
+      try {
+        var found = file == null ? null : await _readModel(file, id);
+        // A calibration saved by an older build: use it only if it is this
+        // participant's, and copy it into the new folder. The old file stays
+        // where it is, so another participant's old file is never touched.
+        if (found == null && file != null) {
+          for (final name in legacyModelFileNames(id)) {
+            found = await _readModel(File('${store!.directory.path}/$legacyModelFolder/$name'), id);
+            if (found != null) break;
+          }
+          if (found != null) {
+            try {
+              await file.parent.create(recursive: true);
+              await file.writeAsString(jsonEncode(found.$2));
+            } catch (e) {
+              debugPrint("[focus] could not copy $id's calibration to its new file: $e");
+            }
+          }
+        }
+        if (found != null) {
+          loaded = found.$1;
+          status = "Using $id's calibration from ${_date(loaded.created)}. Recalibrate if the fit or the day differs.";
+        }
+      } on FormatException {
+        status = "$id's saved calibration is from an earlier version of the focus score. Recalibrate to use it.";
+      } catch (e) {
+        debugPrint('[focus] could not read the saved model for $id: $e');
+      }
+    }
+    // A later call (the participant typed on) wins.
+    if (load != _load || calibrating) return;
+    if (loaded == null && model == null && modelParticipant == null && statusText == status) return;
+    model = loaded;
+    modelParticipant = loaded == null ? null : id;
+    _resetScore();
+    statusText = status;
     notifyListeners();
   }
 
@@ -205,7 +307,7 @@ class FocusSession extends ChangeNotifier {
     final run = ++_run;
     final settings = _settings;
     final started = DateTime.now();
-    final calibration = _Calibration(settings);
+    final calibration = _Calibration(settings, participant: store?.participantId);
     _calibration = calibration;
     blockNumber = 0;
     _setState(FocusState.preparing, 'Getting ready…');
@@ -302,18 +404,24 @@ class FocusSession extends ChangeNotifier {
       );
       return;
     }
+    final who = calibration.participant;
     model = trained;
+    modelParticipant = who;
+    _load++; // a load started during the calibration must not replace it
     _resetScore();
     try {
-      final file = _modelFile;
+      final file = who == null ? null : _modelFileFor(who);
       if (file != null) {
         await file.parent.create(recursive: true);
-        await file.writeAsString(jsonEncode(trained.toJson()));
+        await file.writeAsString(
+          jsonEncode({'participant': who, 'saved': DateTime.now().toIso8601String(), 'model': trained.toJson()}),
+        );
       }
       await _recorder?.finish({
         'kind': 'focus-calibration',
         'version': 1,
         'started': started.toIso8601String(),
+        'participant': who,
         'settings': {
           'blocksPerCondition': calibration.settings.blocksPerCondition,
           'blockSeconds': calibration.settings.blockSeconds,
@@ -340,7 +448,7 @@ class FocusSession extends ChangeNotifier {
               '(data lost over Bluetooth or artifacts).';
     await _end(
       run,
-      'Calibrated: ${(trained.cvAccuracy * 100).round()}% of held-out windows classified correctly '
+      'Calibrated${who == null ? '' : ' $who'}: ${(trained.cvAccuracy * 100).round()}% of held-out windows classified correctly '
       '(AUC ${trained.cvAuc.toStringAsFixed(2)}), $verdict.$leftOut',
     );
   }
@@ -502,9 +610,13 @@ class FocusSession extends ChangeNotifier {
 
 /// Calibration blocks and the windows that fall in their usable part.
 class _Calibration {
-  _Calibration(this.settings);
+  _Calibration(this.settings, {this.participant});
 
   final FocusCalibrationSettings settings;
+
+  /// Who was being calibrated when it started; the model is saved for them
+  /// even if the participant box changes meanwhile.
+  final String? participant;
   final blocks = <_Block>[];
 
   void startBlock({required bool focus, required double cue}) {
